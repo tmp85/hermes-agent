@@ -1,0 +1,11 @@
+name: agent_bus
+version: 1.0.0
+description: "Opt-in, profile-authorized message bus for agents sharing one Hermes installation. Stores correlated handoffs and approval requests in the installation root state.db."
+author: NousResearch
+kind: backend
+provides_tools:
+  - agent_message_send
+  - agent_message_inbox
+  - agent_message_claim
+  - agent_message_renew
+  - agent_message_resolve

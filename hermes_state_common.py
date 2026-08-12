@@ -504,6 +504,26 @@ CREATE TABLE IF NOT EXISTS async_delegations (
     delivery_claimed_at REAL
 );
 
+CREATE TABLE IF NOT EXISTS agent_messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    sender TEXT NOT NULL,
+    recipient TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'task'
+        CHECK (kind IN ('task', 'request', 'reply', 'approval', 'denial')),
+    payload TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending'
+        CHECK (status IN ('pending', 'claimed', 'done', 'error')),
+    reply_to INTEGER,
+    created_at REAL NOT NULL,
+    claimed_at REAL,
+    claimed_by TEXT,
+    claim_expires_at REAL,
+    resolved_at REAL,
+    error_code TEXT,
+    dedupe_key TEXT,
+    FOREIGN KEY (reply_to) REFERENCES agent_messages(id)
+);
+
 CREATE INDEX IF NOT EXISTS idx_sessions_source ON sessions(source);
 CREATE INDEX IF NOT EXISTS idx_sessions_source_id ON sessions(source, id);
 CREATE INDEX IF NOT EXISTS idx_sessions_parent ON sessions(parent_session_id);
@@ -524,6 +544,10 @@ CREATE INDEX IF NOT EXISTS idx_session_model_usage_session ON session_model_usag
 CREATE INDEX IF NOT EXISTS idx_session_model_usage_model ON session_model_usage(model);
 CREATE INDEX IF NOT EXISTS idx_async_delegations_delivery
     ON async_delegations(delivery_state, completed_at);
+CREATE INDEX IF NOT EXISTS idx_agent_messages_inbox
+    ON agent_messages(recipient, status, created_at, id);
+CREATE INDEX IF NOT EXISTS idx_agent_messages_reply_to
+    ON agent_messages(reply_to) WHERE reply_to IS NOT NULL;
 """
 
 
@@ -532,6 +556,8 @@ CREATE INDEX IF NOT EXISTS idx_async_delegations_delivery
 # existing databases. SCHEMA_SQL above is run by sqlite executescript
 # which would otherwise fail on legacy DBs ("no such column: active").
 DEFERRED_INDEX_SQL = """
+CREATE UNIQUE INDEX IF NOT EXISTS idx_agent_messages_sender_dedupe
+    ON agent_messages(sender, dedupe_key) WHERE dedupe_key IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_messages_session_active
     ON messages(session_id, active, timestamp);
 CREATE INDEX IF NOT EXISTS idx_messages_active_null

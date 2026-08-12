@@ -372,6 +372,16 @@ DEFAULT_CONFIG = {
         "reasoning_echo": False,
     },
 
+    # Shared profile-to-profile messaging. The bundled agent_bus plugin stays
+    # out of the default toolset and also fails closed until this root policy
+    # is explicitly enabled. Profiles read this policy from the installation
+    # root config rather than their isolated profile config.
+    "agent_bus": {
+        "enabled": False,
+        "routes": {},
+        "approval_authorities": [],
+    },
+
     "terminal": {
         "backend": "local",
         "modal_mode": "auto",
