@@ -319,4 +319,3 @@ class AgentMessageMixin:
             return int(reply.lastrowid)
 
         return self._execute_write(_do)
-
