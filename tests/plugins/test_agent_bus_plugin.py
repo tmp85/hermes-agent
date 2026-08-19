@@ -35,6 +35,52 @@ def _call(handler, args):
     return result
 
 
+def test_dispatch_toolset_excludes_send_and_rejects_policy_decisions():
+    from plugins import agent_bus
+    from plugins.agent_bus import tools
+
+    registrations = []
+
+    class Context:
+        def register_tool(self, **kwargs):
+            registrations.append(kwargs)
+
+    agent_bus.register(Context())
+    dispatch_names = {
+        entry["name"] for entry in registrations
+        if entry["toolset"] == "agent_bus_dispatch"
+    }
+    assert dispatch_names == {
+        "agent_dispatch_inbox",
+        "agent_dispatch_claim",
+        "agent_dispatch_renew",
+        "agent_dispatch_complete",
+    }
+    denied = _call(tools.handle_dispatch_complete, {
+        "message_id": 1,
+        "status": "done",
+        "reply_kind": "approval",
+        "reply_payload": {"decision": "approve"},
+    })
+    assert denied == {
+        "ok": False,
+        "error": "Wake dispatch sessions cannot issue approval decisions.",
+        "error_code": "dispatch_decision_forbidden",
+    }
+    for reply_kind in ("task", "request"):
+        denied = _call(tools.handle_dispatch_complete, {
+            "message_id": 1,
+            "status": "done",
+            "reply_kind": reply_kind,
+            "reply_payload": {"forged": True},
+        })
+        assert denied == {
+            "ok": False,
+            "error": "Wake dispatch sessions may create ordinary replies only.",
+            "error_code": "dispatch_reply_kind_forbidden",
+        }
+
+
 def test_profile_context_derives_sender_and_uses_shared_root_db(instance_root):
     _write_policy(
         instance_root,

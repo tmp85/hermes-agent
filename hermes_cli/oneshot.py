@@ -6,7 +6,8 @@ no stderr chatter.  Just the agent's final text to stdout.
 Toolsets = explicit --toolsets when provided, otherwise whatever the user has
 configured for "cli" in `hermes tools`.
 Rules / memory / AGENTS.md / preloaded skills = same as a normal chat turn.
-Approvals = auto-bypassed (HERMES_YOLO_MODE=1 is set for the call).
+Approvals = normally auto-bypassed; narrow internal runners can select
+fail-closed denial instead.
 Working directory = the user's CWD (AGENTS.md etc. resolve from there as usual).
 
 Model / provider selection mirrors `hermes chat`:
@@ -206,6 +207,7 @@ def run_oneshot(
     toolsets: object = None,
     skills: object = None,
     usage_file: Optional[str] = None,
+    auto_approve: bool = True,
 ) -> int:
     """Execute a single prompt and print only the final content block.
 
@@ -250,10 +252,11 @@ def run_oneshot(
         return 2
     use_config_toolsets = _normalize_toolsets(toolsets) is None
 
-    # Auto-approve any shell / tool approvals.  Non-interactive by
-    # definition — a prompt would hang forever.
-    os.environ["HERMES_YOLO_MODE"] = "1"
-    os.environ["HERMES_ACCEPT_HOOKS"] = "1"
+    # Normal one-shot mode auto-approves because an interactive prompt would
+    # hang forever. Narrow internal runners can retain fail-closed denial.
+    if auto_approve:
+        os.environ["HERMES_YOLO_MODE"] = "1"
+        os.environ["HERMES_ACCEPT_HOOKS"] = "1"
 
     # One-shot prints a single final response and exits: there is no later turn
     # for a detached subagent's completion to re-enter, and nothing here drains
@@ -283,6 +286,7 @@ def run_oneshot(
                     toolsets=explicit_toolsets,
                     use_config_toolsets=use_config_toolsets,
                     skills=skills,
+                    auto_approve=auto_approve,
                 )
             except BaseException as exc:  # noqa: BLE001
                 # Capture anything that escapes the agent (including OSError
@@ -361,6 +365,7 @@ def _run_agent(
     toolsets: object = None,
     use_config_toolsets: bool = True,
     skills: object = None,
+    auto_approve: bool = True,
 ) -> tuple[str, dict]:
     """Build an AIAgent exactly like a normal CLI chat turn would, then
     run a single conversation.  Returns ``(final_response, run_result)``."""
@@ -445,19 +450,16 @@ def _run_agent(
     if toolsets_list is None and use_config_toolsets:
         toolsets_list = sorted(_get_platform_tools(cfg, "cli"))
 
-    # Ensure MCP tools are discovered before building the agent.  Oneshot
-    # bypasses cli.py's _prepare_agent_startup MCP background path and
-    # HermesCLI._init_agent's wait — it builds AIAgent directly here, so the
-    # tool snapshot at construction time misses any MCP server that hasn't
-    # registered yet.  This helper starts discovery if needed (idempotent) and
-    # bounded-waits with the larger single-query bound (default 15s) because
-    # there is only ONE turn and no between-turns late-binding refresh (#38448).
-    from hermes_cli.mcp_startup import ensure_mcp_discovery_before_agent_build
+    # Normal one-shot mode discovers configured MCP servers before constructing
+    # its immutable tool snapshot. Fail-closed internal runners must perform no
+    # external tool discovery or attacker-triggerable MCP process startup.
+    if auto_approve:
+        from hermes_cli.mcp_startup import ensure_mcp_discovery_before_agent_build
 
-    ensure_mcp_discovery_before_agent_build(
-        logger=logging.getLogger(__name__),
-        single_query=True,
-    )
+        ensure_mcp_discovery_before_agent_build(
+            logger=logging.getLogger(__name__),
+            single_query=True,
+        )
 
     skills_prompt = _build_preloaded_skills_prompt(skills)
 

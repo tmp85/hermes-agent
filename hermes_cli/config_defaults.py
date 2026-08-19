@@ -378,6 +378,18 @@ DEFAULT_CONFIG = {
     # root config rather than their isolated profile config.
     "agent_bus": {
         "enabled": False,
+        # When enabled, a profile gateway wakes a fresh, isolated one-shot for
+        # due inbox work. The notice contains no mailbox content; the turn must
+        # inspect and claim work through the agent_bus tools.
+        "dispatch_in_gateway": False,
+        "poll_interval_seconds": 15,
+        "dispatch_lease_seconds": 600,
+        "turn_timeout_seconds": 300,
+        "retry_backoff_seconds": 15,
+        "retry_backoff_max_seconds": 300,
+        # Suspend an unclaimed message after this many failed wake turns. This
+        # bounds unattended model spend while leaving later messages eligible.
+        "dispatch_max_attempts": 5,
         "routes": {},
         "approval_authorities": [],
     },

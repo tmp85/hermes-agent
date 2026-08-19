@@ -6840,6 +6840,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
     _shutdown_watchdog_done: Optional["threading.Event"] = None
     _platform_lock_takeover_on_start: bool = False
     _reconnect_watcher_task: Optional["asyncio.Task"] = None
+    _agent_bus_dispatcher: Optional[Any] = None
 
     def __init__(self, config: Optional[GatewayConfig] = None):
         global _gateway_runner_ref
@@ -7239,6 +7240,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
 
         # Track background tasks to prevent garbage collection mid-execution
         self._background_tasks: set = set()
+        self._agent_bus_dispatcher = None
 
         # Event-loop liveness heartbeat (#66892): rewritten every 30s while
         # the loop is dispatching. External supervisors use the file mtime /
@@ -13344,6 +13346,11 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         # simply don't use kanban; this loop becomes a no-op.
         self._spawn_supervised(self._kanban_dispatcher_watcher, "kanban_dispatcher_watcher")
 
+        # Agent-bus dispatch is deliberately independent of delivery adapters:
+        # it runs a fresh local one-shot with a fixed content-free notice, and
+        # the child reads/claims mailbox contents through its own tool calls.
+        self._start_agent_bus_dispatcher()
+
         # Start background reconnection watcher for platforms that failed at startup
         if self._failed_platforms:
             logger.info(
@@ -13420,6 +13427,57 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         logger.info("Press Ctrl+C to stop")
         
         return True
+
+    def _start_agent_bus_dispatcher(self) -> None:
+        """Start the opt-in bus watcher only for a routable profile with its tools."""
+        try:
+            if self._agent_bus_dispatcher is not None:
+                return
+            # One dispatcher is tied to one canonical profile. Multiplexed
+            # gateways host several profile adapter sets in one process and
+            # require explicit per-profile lifecycle wiring; fail closed until
+            # that support exists rather than silently waking only the primary.
+            if getattr(self.config, "multiplex_profiles", False):
+                logger.info("Agent bus dispatch disabled for multiplexed gateway")
+                return
+            from gateway.agent_bus_dispatcher import (
+                AgentBusDispatcher,
+                agent_bus_dispatch_enabled,
+                agent_bus_dispatch_supported,
+            )
+            from hermes_cli.config import load_config, read_user_config_raw
+            from hermes_cli.profiles import get_active_profile_name
+            from hermes_cli.tools_config import _get_platform_tools
+            from hermes_constants import get_default_hermes_root
+
+            profile = get_active_profile_name()
+            if not profile or profile == "custom":
+                return
+            if not agent_bus_dispatch_supported():
+                logger.warning(
+                    "Agent bus dispatch disabled: process-tree containment unsupported"
+                )
+                return
+            root_config = read_user_config_raw(get_default_hermes_root() / "config.yaml")
+            policy = root_config.get("agent_bus") if isinstance(root_config, dict) else {}
+            if not isinstance(policy, dict):
+                return
+            platform_toolsets = {
+                getattr(platform, "value", str(platform)).lower(): _get_platform_tools(
+                    load_config(), getattr(platform, "value", str(platform)).lower()
+                )
+                for platform in self.adapters
+            }
+            if not agent_bus_dispatch_enabled(policy, profile, platform_toolsets):
+                return
+            dispatcher = AgentBusDispatcher(
+                profile, get_default_hermes_root() / "state.db", policy,
+            )
+            self._agent_bus_dispatcher = dispatcher
+            self._spawn_supervised(dispatcher.watch, "agent_bus_dispatcher")
+            logger.info("Agent bus dispatch enabled for profile=%s", profile)
+        except Exception:
+            logger.warning("Agent bus dispatch startup failed", exc_info=True)
 
     _MAX_SUPERVISED_RESTARTS = 5
     # A task that ran at least this long before crashing is treated as having
@@ -14880,6 +14938,17 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             self._running = False
             self._clear_plugin_message_injector()
             self._draining = True
+
+            # The bus child is outside the gateway's normal agent registry;
+            # terminate it before draining so shutdown cannot leave a local
+            # one-shot running after its owning gateway has stopped.
+            dispatcher = getattr(self, "_agent_bus_dispatcher", None)
+            self._agent_bus_dispatcher = None
+            if dispatcher is not None:
+                try:
+                    dispatcher.stop()
+                except Exception:
+                    logger.warning("Agent bus dispatch shutdown failed", exc_info=True)
 
             stop_watchdog = getattr(self, "_stop_systemd_watchdog", None)
             if callable(stop_watchdog):

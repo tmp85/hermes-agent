@@ -521,6 +521,18 @@ CREATE TABLE IF NOT EXISTS agent_messages (
     resolved_at REAL,
     error_code TEXT,
     dedupe_key TEXT,
+    dispatch_state TEXT NOT NULL DEFAULT 'pending'
+        CHECK (dispatch_state IN ('pending', 'leased', 'delivered')),
+    dispatch_claim TEXT,
+    dispatch_claimed_at REAL,
+    dispatch_expires_at REAL,
+    dispatch_owner_pid INTEGER,
+    dispatch_owner_started_at REAL,
+    dispatch_attempts INTEGER NOT NULL DEFAULT 0,
+    dispatch_last_error TEXT,
+    dispatch_next_attempt_at REAL NOT NULL DEFAULT 0,
+    dispatch_suspended INTEGER NOT NULL DEFAULT 0,
+    dispatch_suspended_at REAL,
     FOREIGN KEY (reply_to) REFERENCES agent_messages(id)
 );
 
@@ -558,6 +570,9 @@ CREATE INDEX IF NOT EXISTS idx_agent_messages_reply_to
 DEFERRED_INDEX_SQL = """
 CREATE UNIQUE INDEX IF NOT EXISTS idx_agent_messages_sender_dedupe
     ON agent_messages(sender, dedupe_key) WHERE dedupe_key IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_agent_messages_dispatch_due
+    ON agent_messages(recipient, dispatch_suspended, dispatch_state,
+                      dispatch_next_attempt_at, created_at, id);
 CREATE INDEX IF NOT EXISTS idx_messages_session_active
     ON messages(session_id, active, timestamp);
 CREATE INDEX IF NOT EXISTS idx_messages_active_null

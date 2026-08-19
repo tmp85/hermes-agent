@@ -253,6 +253,22 @@ def handle_resolve(args: dict, **_: Any) -> str:
         return _error("Shared agent message could not be resolved.", "storage_error")
 
 
+def handle_dispatch_complete(args: dict, **kwargs: Any) -> str:
+    """Resolve wake work without exposing approval/denial authority."""
+    reply_kind = str(args.get("reply_kind") or "reply").strip().lower()
+    if reply_kind in _DECISION_KINDS:
+        return _error(
+            "Wake dispatch sessions cannot issue approval decisions.",
+            "dispatch_decision_forbidden",
+        )
+    if reply_kind != "reply":
+        return _error(
+            "Wake dispatch sessions may create ordinary replies only.",
+            "dispatch_reply_kind_forbidden",
+        )
+    return handle_resolve(args, **kwargs)
+
+
 SEND_SCHEMA = {
     "name": "agent_message_send",
     "description": (
@@ -331,6 +347,28 @@ RESOLVE_SCHEMA = {
                 "enum": ["reply", "approval", "denial"],
                 "default": "reply",
             },
+            "error_code": {"type": "string"},
+        },
+        "required": ["message_id", "status"],
+    },
+}
+
+DISPATCH_INBOX_SCHEMA = {**INBOX_SCHEMA, "name": "agent_dispatch_inbox"}
+DISPATCH_CLAIM_SCHEMA = {**CLAIM_SCHEMA, "name": "agent_dispatch_claim"}
+DISPATCH_RENEW_SCHEMA = {**RENEW_SCHEMA, "name": "agent_dispatch_renew"}
+DISPATCH_COMPLETE_SCHEMA = {
+    "name": "agent_dispatch_complete",
+    "description": (
+        "Complete claimed wake work with done/error and an optional ordinary reply. "
+        "Approval and denial decisions are forbidden."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "message_id": {"type": "integer"},
+            "status": {"type": "string", "enum": ["done", "error"]},
+            "reply_payload": {"type": "object"},
+            "reply_kind": {"type": "string", "enum": ["reply"], "default": "reply"},
             "error_code": {"type": "string"},
         },
         "required": ["message_id", "status"],

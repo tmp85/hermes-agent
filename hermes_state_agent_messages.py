@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import time
+import uuid
 from typing import Any, Dict, List, Optional
 
 
@@ -134,6 +135,210 @@ class AgentMessageMixin:
             return int(cursor.rowcount)
 
         return self._execute_write(_do)
+
+    def reclaim_expired_agent_message_claims(self, now: Optional[float] = None) -> int:
+        """Reclaim expired work claims without discarding live wake ownership."""
+        return self._reclaim_expired_agent_messages(now)
+
+    def lease_agent_message_for_dispatch(
+        self, recipient: str, lease_seconds: float = 300, now: Optional[float] = None
+    ) -> Optional[Dict[str, Any]]:
+        """Atomically lease the oldest due pending delivery without reading payload."""
+        recipient = self._normalize_agent_identity(recipient, "recipient")
+        lease_seconds = float(lease_seconds)
+        if lease_seconds <= 0 or lease_seconds > 86_400:
+            raise ValueError("lease_seconds must be greater than 0 and at most 86400")
+        now = time.time() if now is None else float(now)
+        claim = uuid.uuid4().hex
+
+        def _do(conn):
+            row = conn.execute(
+                """SELECT id FROM agent_messages
+                   WHERE recipient = ? AND status = 'pending'
+                     AND dispatch_suspended = 0
+                     AND dispatch_state = 'pending'
+                     AND COALESCE(dispatch_next_attempt_at, 0) <= ?
+                   ORDER BY created_at ASC, id ASC LIMIT 1""",
+                (recipient, now),
+            ).fetchone()
+            if row is None:
+                return None
+            message_id = int(row["id"] if isinstance(row, sqlite3.Row) else row[0])
+            cursor = conn.execute(
+                """UPDATE agent_messages
+                   SET dispatch_state = 'leased', dispatch_claim = ?,
+                       dispatch_claimed_at = ?, dispatch_expires_at = ?,
+                       dispatch_owner_pid = NULL, dispatch_owner_started_at = NULL,
+                       dispatch_attempts = COALESCE(dispatch_attempts, 0) + 1
+                   WHERE id = ? AND recipient = ? AND status = 'pending'
+                     AND dispatch_state = 'pending'""",
+                (claim, now, now + lease_seconds, message_id, recipient),
+            )
+            if cursor.rowcount != 1:
+                return None
+            return {
+                "message_id": message_id,
+                "dispatch_claim": claim,
+                "dispatch_expires_at": now + lease_seconds,
+            }
+
+        return self._execute_write(_do)
+
+    def bind_agent_message_dispatch_process(
+        self, message_id: int, dispatch_claim: str, pid: int, started_at: float,
+    ) -> bool:
+        """Bind a leased wake to its local OS process identity."""
+        pid = int(pid)
+        if pid <= 0:
+            raise ValueError("pid must be positive")
+
+        def _do(conn):
+            cursor = conn.execute(
+                """UPDATE agent_messages
+                   SET dispatch_owner_pid = ?, dispatch_owner_started_at = ?
+                   WHERE id = ? AND dispatch_state = 'leased'
+                     AND dispatch_claim = ? AND dispatch_owner_pid IS NULL""",
+                (pid, float(started_at), int(message_id), str(dispatch_claim)),
+            )
+            return cursor.rowcount == 1
+
+        return self._execute_write(_do)
+
+    def list_expired_agent_message_dispatches(
+        self, recipient: str, now: Optional[float] = None,
+    ) -> List[Dict[str, Any]]:
+        """Return content-free expired ownership rows for liveness reconciliation."""
+        recipient = self._normalize_agent_identity(recipient, "recipient")
+        now = time.time() if now is None else float(now)
+        with self._read_ctx() as conn:
+            rows = conn.execute(
+                """SELECT id, dispatch_claim, dispatch_owner_pid,
+                          dispatch_owner_started_at, dispatch_attempts
+                   FROM agent_messages
+                   WHERE recipient = ? AND status = 'pending'
+                     AND dispatch_state = 'leased'
+                     AND dispatch_expires_at IS NOT NULL
+                     AND dispatch_expires_at <= ?""",
+                (recipient, now),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def reclaim_agent_message_dispatch(
+        self, message_id: int, dispatch_claim: str, now: Optional[float] = None,
+    ) -> bool:
+        """Reclaim one expired wake after its owner is confirmed gone."""
+        now = time.time() if now is None else float(now)
+
+        def _do(conn):
+            cursor = conn.execute(
+                """UPDATE agent_messages
+                   SET dispatch_state = 'pending', dispatch_claim = NULL,
+                       dispatch_claimed_at = NULL, dispatch_expires_at = NULL,
+                       dispatch_owner_pid = NULL, dispatch_owner_started_at = NULL,
+                       dispatch_next_attempt_at = ?
+                   WHERE id = ? AND status = 'pending'
+                     AND dispatch_state = 'leased' AND dispatch_claim = ?
+                     AND dispatch_expires_at IS NOT NULL
+                     AND dispatch_expires_at <= ?""",
+                (now, int(message_id), str(dispatch_claim), now),
+            )
+            return cursor.rowcount == 1
+
+        return self._execute_write(_do)
+
+    def mark_agent_message_dispatch_delivered(self, message_id: int, dispatch_claim: str) -> bool:
+        def _do(conn):
+            cursor = conn.execute(
+                """UPDATE agent_messages SET dispatch_state = 'delivered',
+                       dispatch_expires_at = NULL, dispatch_owner_pid = NULL,
+                       dispatch_owner_started_at = NULL
+                   WHERE id = ? AND status IN ('done', 'error')
+                     AND dispatch_state = 'leased' AND dispatch_claim = ?""",
+                (int(message_id), str(dispatch_claim)),
+            )
+            return cursor.rowcount == 1
+
+        return self._execute_write(_do)
+
+    def renew_agent_message_dispatch(
+        self, message_id: int, dispatch_claim: str, lease_seconds: float,
+        now: Optional[float] = None,
+    ) -> bool:
+        """Extend only the matching live dispatch lease."""
+        lease_seconds = float(lease_seconds)
+        if lease_seconds <= 0 or lease_seconds > 86_400:
+            raise ValueError("lease_seconds must be greater than 0 and at most 86400")
+        now = time.time() if now is None else float(now)
+
+        def _do(conn):
+            cursor = conn.execute(
+                """UPDATE agent_messages SET dispatch_expires_at = ?
+                   WHERE id = ? AND status IN ('pending', 'claimed')
+                     AND dispatch_state = 'leased' AND dispatch_claim = ?""",
+                (now + lease_seconds, int(message_id), str(dispatch_claim)),
+            )
+            return cursor.rowcount == 1
+
+        return self._execute_write(_do)
+
+    def suspend_agent_message_dispatch(
+        self, message_id: int, dispatch_claim: str, error_code: str,
+        now: Optional[float] = None,
+    ) -> bool:
+        """Suspend one poison wake while preserving it for operator inspection."""
+        now = time.time() if now is None else float(now)
+        code = str(error_code or "attempt_limit")[:128]
+
+        def _do(conn):
+            cursor = conn.execute(
+                """UPDATE agent_messages
+                   SET dispatch_state = 'pending', dispatch_claim = NULL,
+                       dispatch_claimed_at = NULL, dispatch_expires_at = NULL,
+                       dispatch_owner_pid = NULL, dispatch_owner_started_at = NULL,
+                       dispatch_suspended = 1, dispatch_suspended_at = ?,
+                       dispatch_last_error = ?
+                   WHERE id = ? AND status IN ('pending', 'claimed')
+                     AND dispatch_state = 'leased' AND dispatch_claim = ?""",
+                (now, code, int(message_id), str(dispatch_claim)),
+            )
+            return cursor.rowcount == 1
+
+        return self._execute_write(_do)
+
+    def release_agent_message_dispatch(
+        self, message_id: int, dispatch_claim: str, next_attempt_at: float,
+        error_code: Optional[str] = None,
+    ) -> bool:
+        """Release the matching pending/claimed dispatch lease for later retry."""
+        code = str(error_code or "retry")[:128]
+
+        def _do(conn):
+            cursor = conn.execute(
+                """UPDATE agent_messages
+                   SET dispatch_state = 'pending', dispatch_claim = NULL,
+                       dispatch_claimed_at = NULL, dispatch_expires_at = NULL,
+                       dispatch_owner_pid = NULL, dispatch_owner_started_at = NULL,
+                       dispatch_next_attempt_at = ?, dispatch_last_error = ?
+                   WHERE id = ? AND dispatch_state = 'leased' AND dispatch_claim = ?
+                     AND status IN ('pending', 'claimed')""",
+                (float(next_attempt_at), code, int(message_id), str(dispatch_claim)),
+            )
+            return cursor.rowcount == 1
+
+        return self._execute_write(_do)
+
+    def get_agent_message_dispatch_metadata(self, message_id: int) -> Optional[Dict[str, Any]]:
+        """Return dispatcher state only; deliberately never reads message content."""
+        with self._read_ctx() as conn:
+            row = conn.execute(
+                """SELECT id, status, dispatch_state, dispatch_attempts,
+                          dispatch_suspended, dispatch_suspended_at,
+                          dispatch_last_error, dispatch_owner_pid,
+                          dispatch_owner_started_at
+                   FROM agent_messages WHERE id = ?""",
+                (int(message_id),),
+            ).fetchone()
+        return dict(row) if row is not None else None
 
     def fetch_agent_inbox(
         self,

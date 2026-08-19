@@ -182,6 +182,7 @@ def _run_and_exit_oneshot(
     toolsets: object = None,
     skills: object = None,
     usage_file: object = None,
+    auto_approve: bool = True,
 ) -> None:
     try:
         from hermes_cli.oneshot import run_oneshot
@@ -193,6 +194,7 @@ def _run_and_exit_oneshot(
             toolsets=toolsets,
             skills=skills,
             usage_file=usage_file,
+            auto_approve=auto_approve,
         )
     except KeyboardInterrupt:
         rc = 130
@@ -12084,7 +12086,11 @@ def _prepare_agent_startup(args) -> None:
                 exc_info=True,
             )
     _run_inline_mcp_discovery = True
-    if _is_tui_chat_launch(args):
+    if getattr(args, "oneshot_fail_closed", False):
+        # Internal restricted one-shots must not launch configured MCP servers
+        # before their narrow toolset and denial policy are assembled.
+        _run_inline_mcp_discovery = False
+    elif _is_tui_chat_launch(args):
         # The TUI launcher hands off to a dedicated startup path that already
         # backgrounds MCP discovery with a bounded join before the first tool
         # snapshot.
@@ -12226,6 +12232,7 @@ def _try_fast_chat_launch() -> bool:
             toolsets=getattr(args, "toolsets", None),
             skills=getattr(args, "skills", None),
             usage_file=getattr(args, "usage_file", None),
+            auto_approve=not getattr(args, "oneshot_fail_closed", False),
         )
 
     if (args.resume or args.continue_last) and args.command is None:
@@ -12284,6 +12291,7 @@ def _try_termux_fast_cli_launch() -> bool:
             toolsets=getattr(args, "toolsets", None),
             skills=getattr(args, "skills", None),
             usage_file=getattr(args, "usage_file", None),
+            auto_approve=not getattr(args, "oneshot_fail_closed", False),
         )
 
     if (args.resume or args.continue_last) and args.command is None:
@@ -14217,6 +14225,7 @@ def main():
             toolsets=getattr(args, "toolsets", None),
             skills=getattr(args, "skills", None),
             usage_file=getattr(args, "usage_file", None),
+            auto_approve=not getattr(args, "oneshot_fail_closed", False),
         )
 
     # Handle top-level --resume / --continue as shortcut to chat
