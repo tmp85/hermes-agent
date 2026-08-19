@@ -14,6 +14,10 @@ Exposes an HTTP server with endpoints:
 - GET  /api/sessions/{session_id}/messages — read session message history
 - POST /api/sessions/{session_id}/fork — branch a session using SessionDB lineage
 - POST /api/sessions/{session_id}/chat[/stream] — chat with a persisted session
+- POST /api/sessions/{session_id}/attachments — upload session-scoped attachments
+- GET  /api/sessions/{session_id}/attachments — list a session's attachments
+- DELETE /api/sessions/{session_id}/attachments/{attachment_id} — delete one
+- GET  /api/sessions/{session_id}/attachments/{attachment_id}/content — download bytes
 - POST /v1/runs                    — start a run, returns run_id immediately (202)
 - GET  /v1/runs/{run_id}           — retrieve current run status
 - GET  /v1/runs/{run_id}/events    — SSE stream of structured lifecycle events
@@ -42,6 +46,7 @@ Requires:
 
 import asyncio
 import concurrent.futures
+import base64
 import errno
 import hashlib
 import hmac
@@ -60,6 +65,9 @@ import time
 import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+
+from gateway.platforms import session_attachments as _attachments
+from gateway.platforms.session_attachments import AttachmentError
 
 # Sentinel returned by _resolve_request_profile when a /p/<profile>/ prefix
 # names a profile this gateway does not serve (→ 404). Distinct from None
@@ -916,10 +924,19 @@ def _clear_turn_process_ownership(agent: Any) -> None:
     agent._gateway_turn_process_epoch = None
 
 
-def _session_chat_user_message(body: Dict[str, Any], *, param: str = "message") -> tuple[Any, Optional["web.Response"]]:
-    """Parse and normalize session chat ``message`` / ``input`` like chat completions."""
+def _session_chat_user_message(
+    body: Dict[str, Any], *, param: str = "message", allow_empty: bool = False
+) -> tuple[Any, Optional["web.Response"]]:
+    """Parse and normalize session chat ``message`` / ``input`` like chat completions.
+
+    ``allow_empty`` is set only when the turn carries attachments, which are
+    themselves a visible payload — an attachments-only turn is legitimate.
+    Text-only turns keep the original "message is required" behavior.
+    """
     user_message = body.get("message") or body.get("input")
     if not _content_has_visible_payload(user_message):
+        if allow_empty:
+            return "", None
         return None, web.json_response(
             _openai_error("Missing 'message' field", code="missing_message"),
             status=400,
@@ -1281,6 +1298,23 @@ def _reserve_pending_api_work(adapter):
             _release_pending_api_work(adapter, reservation)
 
 
+# Attachment uploads are the one route whose legitimate body exceeds
+# MAX_REQUEST_BYTES: five files at the 10 MiB per-file cap plus multipart
+# framing. Give that route its own envelope instead of raising the global
+# limit — every other endpoint keeps the smaller cap, and the per-file and
+# per-request byte limits are still enforced while the parts stream, so the
+# wider envelope does not let a single file grow.
+_ATTACHMENT_UPLOAD_PATH_RE = re.compile(
+    r"^(?:/p/[^/]+)?/api/sessions/[^/]+/attachments/?$"
+)
+
+
+def _max_request_bytes_for(request) -> int:
+    if request.method == "POST" and _ATTACHMENT_UPLOAD_PATH_RE.match(request.path or ""):
+        return _attachments.MAX_UPLOAD_REQUEST_BYTES
+    return MAX_REQUEST_BYTES
+
+
 if AIOHTTP_AVAILABLE:
     @web.middleware
     async def body_limit_middleware(request, handler):
@@ -1289,7 +1323,7 @@ if AIOHTTP_AVAILABLE:
             cl = request.headers.get("Content-Length")
             if cl is not None:
                 try:
-                    if int(cl) > MAX_REQUEST_BYTES:
+                    if int(cl) > _max_request_bytes_for(request):
                         return web.json_response(_openai_error("Request body too large.", code="body_too_large"), status=413)
                 except ValueError:
                     return web.json_response(_openai_error("Invalid Content-Length header.", code="invalid_content_length"), status=400)
@@ -1561,6 +1595,10 @@ class APIServerAdapter(BasePlatformAdapter):
         self._session_dbs: Dict[str, Any] = {}
         self._session_db_cache_lock = threading.Lock()
         self._session_db_cache_closed = False
+        # Lazy-init per-profile-home SessionAttachmentStore. Set directly to
+        # override in tests/manual wiring, exactly like ``_session_db``.
+        self._attachment_store: Optional[Any] = None
+        self._attachment_stores: Dict[str, Any] = {}
         # Last-known-good resolved model per session (keyed by gateway_session_key
         # ONLY — never session_id, which rotates/is ephemeral for one-off API
         # server requests; "*" is the process-wide fallback), mirroring
@@ -2241,6 +2279,18 @@ class APIServerAdapter(BasePlatformAdapter):
             ("POST", "/api/sessions/{session_id}/chat", self._handle_session_chat),
             ("POST", "/api/sessions/{session_id}/chat/stream", self._handle_session_chat_stream),
             ("POST", "/api/sessions/{session_id}/model", self._handle_session_model_lock),
+            ("GET", "/api/sessions/{session_id}/attachments", self._handle_list_attachments),
+            ("POST", "/api/sessions/{session_id}/attachments", self._handle_upload_attachments),
+            (
+                "GET",
+                "/api/sessions/{session_id}/attachments/{attachment_id}/content",
+                self._handle_download_attachment,
+            ),
+            (
+                "DELETE",
+                "/api/sessions/{session_id}/attachments/{attachment_id}",
+                self._handle_delete_attachment,
+            ),
             ("POST", "/v1/chat/completions", self._handle_chat_completions),
             ("POST", "/v1/responses", self._handle_responses),
             ("GET", "/v1/responses/{response_id}", self._handle_get_response),
@@ -2282,6 +2332,12 @@ class APIServerAdapter(BasePlatformAdapter):
     # (e.g. ``agent:main:webui:dm:user-42``) while staying small enough
     # that the sanitized form is safe to pass into Honcho / state.db.
     _MAX_SESSION_HEADER_LEN = 256
+
+    # Attachment upload streaming. ``_MAX_UPLOAD_PARTS`` bounds iteration over
+    # a chunked (Content-Length-free) multipart body that carries many
+    # non-file form fields — the five-file cap alone would not stop that.
+    _ATTACHMENT_CHUNK_BYTES = 64 * 1024
+    _MAX_UPLOAD_PARTS = 32
 
     def _parse_session_key_header(
         self, request: "web.Request"
@@ -2430,6 +2486,71 @@ class APIServerAdapter(BasePlatformAdapter):
         except Exception as e:
             logger.debug("SessionDB unavailable for API server: %s", e)
             return None
+
+    # ------------------------------------------------------------------
+    # Session attachment store helper
+    # ------------------------------------------------------------------
+
+    def _open_and_cache_attachment_store(self, home) -> Optional[Any]:
+        """Sync core: return the cached attachment store for ``home``.
+
+        Mirrors ``_open_and_cache_session_db`` — one store per profile home,
+        never written into ``self._attachment_store`` (that stays reserved for
+        an explicit test/manual override).
+        """
+        key = str(home)
+        store = self._attachment_stores.get(key)
+        if store is None:
+            store = _attachments.SessionAttachmentStore(Path(home))
+            self._attachment_stores[key] = store
+        return store
+
+    async def _ensure_attachment_store_async(self) -> Optional[Any]:
+        """Resolve the active profile's attachment store, or None if unavailable.
+
+        Returning None is how the feature reports "not available here"; the
+        capabilities endpoint omits the attachments block in that case rather
+        than advertising a contract the runtime cannot honor.
+        """
+        if self._attachment_store is not None:
+            return self._attachment_store
+        try:
+            from hermes_constants import get_hermes_home
+
+            home = get_hermes_home()
+            key = str(home)
+            cached = self._attachment_stores.get(key)
+            if cached is not None:
+                return cached
+            if self._session_db_lock is None:
+                self._session_db_lock = asyncio.Lock()
+            async with self._session_db_lock:
+                cached = self._attachment_stores.get(key)
+                if cached is not None:
+                    return cached
+                return await asyncio.to_thread(self._open_and_cache_attachment_store, home)
+        except Exception as exc:
+            logger.debug("Attachment store unavailable for API server: %s", exc)
+            return None
+
+    @staticmethod
+    def _attachment_error_response(exc: "AttachmentError") -> "web.Response":
+        return web.json_response(
+            _openai_error(exc.message, code=exc.code, err_type="invalid_request_error"),
+            status=exc.status,
+        )
+
+    async def _attachment_store_or_503(self):
+        store = await self._ensure_attachment_store_async()
+        if store is None:
+            return None, web.json_response(
+                _openai_error(
+                    "Session attachments are not available on this server",
+                    code="attachments_unavailable",
+                ),
+                status=503,
+            )
+        return store, None
 
     # ------------------------------------------------------------------
     # Agent creation helper
@@ -3314,7 +3435,13 @@ class APIServerAdapter(BasePlatformAdapter):
         if auth_err:
             return auth_err
 
-        return web.json_response({
+        # Advertise attachments only when the store actually opened for this
+        # profile. Clients capability-detect; they must never infer support
+        # from a version string, so a home we cannot write to must not appear
+        # to support uploads.
+        attachments_available = await self._ensure_attachment_store_async() is not None
+
+        payload = {
             "object": "hermes.api_server.capabilities",
             "platform": "hermes-agent",
             "model": self._model_name,
@@ -3351,6 +3478,7 @@ class APIServerAdapter(BasePlatformAdapter):
                 "session_chat_streaming": True,
                 "session_fork": True,
                 "session_model_lock": True,
+                "session_attachments": attachments_available,
                 "admin_config_rw": False,
                 "jobs_admin": False,
                 "memory_write_api": False,
@@ -3420,7 +3548,33 @@ class APIServerAdapter(BasePlatformAdapter):
                     "path": "/v1/artifacts/download/{artifact_id}",
                 },
             },
-        })
+        }
+        if attachments_available:
+            capability = _attachments.SessionAttachmentStore.capability()
+            # Report the cap this endpoint actually applies, not the ADR
+            # ceiling: content parts are normalized to MAX_NORMALIZED_TEXT_LENGTH,
+            # so advertising 100 KB here would over-promise.
+            capability["max_text_injection_bytes"] = self._effective_text_injection_bytes()
+            payload["attachments"] = capability
+            payload["endpoints"].update({
+                "session_attachments": {
+                    "method": "GET",
+                    "path": "/api/sessions/{session_id}/attachments",
+                },
+                "session_attachment_upload": {
+                    "method": "POST",
+                    "path": "/api/sessions/{session_id}/attachments",
+                },
+                "session_attachment_content": {
+                    "method": "GET",
+                    "path": "/api/sessions/{session_id}/attachments/{attachment_id}/content",
+                },
+                "session_attachment_delete": {
+                    "method": "DELETE",
+                    "path": "/api/sessions/{session_id}/attachments/{attachment_id}",
+                },
+            })
+        return web.json_response(payload)
 
     # ------------------------------------------------------------------
     # Browser-extension control (authenticated local/VPS API)
@@ -4458,7 +4612,19 @@ class APIServerAdapter(BasePlatformAdapter):
             return err
         db = await self._ensure_session_db_async()
         deleted = await asyncio.to_thread(db.delete_session, session_id)
-        return web.json_response({"object": "hermes.session.deleted", "id": session_id, "deleted": bool(deleted)})
+        payload = {"object": "hermes.session.deleted", "id": session_id, "deleted": bool(deleted)}
+        # Deleting the canonical session removes its session-owned attachment
+        # bytes too. The receipt is reported rather than swallowed: a byte
+        # removal that failed must be visible, not silently "deleted".
+        store = await self._ensure_attachment_store_async()
+        if store is not None:
+            try:
+                receipt = await asyncio.to_thread(store.delete_session, session_id)
+            except Exception:
+                logger.exception("Attachment cascade failed for session %s", session_id)
+                receipt = {"requested": None, "deleted": 0, "bytes_removal_failed": ["unknown"]}
+            payload["attachments"] = receipt
+        return web.json_response(payload)
 
     async def _handle_session_messages(self, request: "web.Request") -> "web.Response":
         """GET /api/sessions/{session_id}/messages."""
@@ -4518,6 +4684,362 @@ class APIServerAdapter(BasePlatformAdapter):
                 "returned": len(messages),
             },
         })
+
+    # ------------------------------------------------------------------
+    # Session attachments
+    # ------------------------------------------------------------------
+
+    async def _attachment_session_and_store(self, request: "web.Request"):
+        """Shared preamble: auth → exact session exists → store available."""
+        auth_err = self._check_auth(request)
+        if auth_err:
+            return None, None, auth_err
+        session_id = request.match_info["session_id"]
+        _, err = await self._get_existing_session_or_404(session_id)
+        if err:
+            return None, None, err
+        store, err = await self._attachment_store_or_503()
+        if err:
+            return None, None, err
+        return session_id, store, None
+
+    async def _handle_upload_attachments(self, request: "web.Request") -> "web.Response":
+        """POST /api/sessions/{session_id}/attachments — multipart upload.
+
+        All-or-nothing: any rejected file removes every byte this request
+        wrote and commits no metadata, so a client never has to reconcile a
+        partially-accepted batch.
+        """
+        session_id, store, err = await self._attachment_session_and_store(request)
+        if err:
+            return err
+
+        if not (request.content_type or "").lower().startswith("multipart/form-data"):
+            return web.json_response(
+                _openai_error(
+                    "Attachment uploads must use multipart/form-data",
+                    code="invalid_content_type",
+                ),
+                status=415,
+            )
+        try:
+            reader = await request.multipart()
+        except Exception:
+            return web.json_response(
+                _openai_error("Malformed multipart body", code="invalid_multipart"),
+                status=400,
+            )
+
+        staged: List[Any] = []
+        rows: List[Dict[str, Any]] = []
+        total = 0
+        parts_seen = 0
+
+        def _cleanup() -> None:
+            for item in staged:
+                item.abort()
+
+        try:
+            while True:
+                part = await reader.next()
+                if part is None:
+                    break
+                parts_seen += 1
+                if parts_seen > self._MAX_UPLOAD_PARTS:
+                    raise AttachmentError(
+                        "too_many_attachments",
+                        "Too many parts in the upload request.",
+                        400,
+                    )
+                filename = getattr(part, "filename", None)
+                is_file = bool(filename)
+                if is_file and len(rows) >= _attachments.MAX_ATTACHMENTS_PER_TURN:
+                    raise AttachmentError(
+                        "too_many_attachments",
+                        f"At most {_attachments.MAX_ATTACHMENTS_PER_TURN} files may be "
+                        "uploaded per request.",
+                        400,
+                    )
+                item = None
+                if is_file:
+                    item = await asyncio.to_thread(
+                        store.stage,
+                        session_id,
+                        filename=filename,
+                        declared_mime=part.headers.get("Content-Type"),
+                    )
+                    staged.append(item)
+                while True:
+                    # read_chunk (not read) is deliberate: it streams, so the
+                    # app-wide client_max_size buffer cap never applies and a
+                    # legitimate 10 MiB file is not truncated into a 413. The
+                    # per-file and per-request caps below are the real limits.
+                    chunk = await part.read_chunk(self._ATTACHMENT_CHUNK_BYTES)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > _attachments.MAX_UPLOAD_REQUEST_BYTES:
+                        raise AttachmentError(
+                            "attachment_too_large",
+                            "Upload request exceeds the total byte limit.",
+                            413,
+                        )
+                    if item is not None:
+                        await asyncio.to_thread(item.write, chunk)
+                if item is not None:
+                    rows.append(await asyncio.to_thread(item.finalize))
+        except AttachmentError as exc:
+            _cleanup()
+            return self._attachment_error_response(exc)
+        except Exception:
+            _cleanup()
+            logger.exception("Attachment upload failed for session %s", session_id)
+            return web.json_response(
+                _openai_error(
+                    "Attachment storage failed.", code="attachment_storage_failed"
+                ),
+                status=507,
+            )
+
+        if not rows:
+            _cleanup()
+            return web.json_response(
+                _openai_error(
+                    "No files were included in the upload", code="no_attachments"
+                ),
+                status=400,
+            )
+
+        try:
+            data = await asyncio.to_thread(store.commit_batch, rows)
+        except AttachmentError as exc:
+            _cleanup()
+            return self._attachment_error_response(exc)
+
+        logger.info(
+            "Stored %d session attachment(s) for session %s: %s",
+            len(data),
+            session_id,
+            ", ".join(item["id"] for item in data),
+        )
+        return web.json_response(
+            {"object": "hermes.attachment.list", "session_id": session_id, "data": data},
+            status=201,
+        )
+
+    async def _handle_list_attachments(self, request: "web.Request") -> "web.Response":
+        """GET /api/sessions/{session_id}/attachments."""
+        session_id, store, err = await self._attachment_session_and_store(request)
+        if err:
+            return err
+        rows = await asyncio.to_thread(store.list_for_session, session_id)
+        return web.json_response(
+            {
+                "object": "hermes.attachment.list",
+                "session_id": session_id,
+                "data": [_attachments.as_public_dict(r) for r in rows],
+            }
+        )
+
+    async def _handle_delete_attachment(self, request: "web.Request") -> "web.Response":
+        """DELETE /api/sessions/{session_id}/attachments/{attachment_id}."""
+        session_id, store, err = await self._attachment_session_and_store(request)
+        if err:
+            return err
+        attachment_id = request.match_info["attachment_id"]
+        try:
+            deleted = await asyncio.to_thread(store.delete, session_id, attachment_id)
+        except AttachmentError as exc:
+            return self._attachment_error_response(exc)
+        if not deleted:
+            return self._attachment_error_response(_attachments._not_found())
+        return web.json_response(
+            {
+                "object": "hermes.attachment.deleted",
+                "id": attachment_id,
+                "session_id": session_id,
+                "deleted": True,
+            }
+        )
+
+    async def _handle_download_attachment(self, request: "web.Request") -> "web.StreamResponse":
+        """GET /api/sessions/{session_id}/attachments/{attachment_id}/content.
+
+        Bounded streaming with a sanitized filename, a content type taken from
+        the verified-at-upload metadata (never from client or model text), and
+        no byte-range support in this version.
+        """
+        session_id, store, err = await self._attachment_session_and_store(request)
+        if err:
+            return err
+        attachment_id = request.match_info["attachment_id"]
+        row = await asyncio.to_thread(store.get_row, session_id, attachment_id)
+        if row is None:
+            return self._attachment_error_response(_attachments._not_found())
+        if row.get("status") != "ready":
+            return self._attachment_error_response(
+                AttachmentError(
+                    "attachment_not_ready", "Attachment is not ready.", 409
+                )
+            )
+        try:
+            path = await asyncio.to_thread(store.content_path, row)
+        except AttachmentError as exc:
+            return self._attachment_error_response(exc)
+
+        response = web.StreamResponse(
+            status=200,
+            headers={
+                "Content-Type": row["mime_type"],
+                "Content-Disposition": self._content_disposition(row["name"]),
+                "Content-Length": str(int(row["size"])),
+                "X-Content-Type-Options": "nosniff",
+                "Accept-Ranges": "none",
+                "Cache-Control": "private, no-store",
+            },
+        )
+        await response.prepare(request)
+        with open(path, "rb") as fh:
+            while True:
+                chunk = await asyncio.to_thread(fh.read, self._ATTACHMENT_CHUNK_BYTES)
+                if not chunk:
+                    break
+                await response.write(chunk)
+        await response.write_eof()
+        return response
+
+    @staticmethod
+    def _effective_text_injection_bytes() -> int:
+        """Per-file text-injection cap this endpoint can actually honor."""
+        return min(_attachments.MAX_TEXT_INJECTION_BYTES, MAX_NORMALIZED_TEXT_LENGTH)
+
+    @classmethod
+    def _attachment_content_parts(cls, store, rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """Build the model-visible content parts for one turn's attachments.
+
+        Images become native multimodal parts.  Text is injected bounded and
+        labeled.  PDFs contribute metadata only: this endpoint has no document
+        extraction wired up, and the ADR is explicit that an unsupported
+        -processing answer beats pretending the file was read.  No branch ever
+        emits a filesystem path — the transcript is client-readable.
+        """
+        per_file_limit = cls._effective_text_injection_bytes()
+        turn_budget = _attachments.MAX_TURN_TEXT_INJECTION_BYTES
+        parts: List[Dict[str, Any]] = []
+        for row in rows:
+            mime = row["mime_type"]
+            label = (
+                f'[attachment id={row["id"]} name="{row["name"]}" '
+                f'type={mime} size={row["size"]}]'
+            )
+            if mime in _attachments._IMAGE_MIME_TYPES:
+                data = store.read_bytes(row)
+                encoded = base64.b64encode(data).decode("ascii")
+                parts.append({"type": "text", "text": label})
+                parts.append(
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": f"data:{mime};base64,{encoded}"},
+                    }
+                )
+            elif mime in _attachments._TEXT_MIME_TYPES:
+                limit = min(per_file_limit, turn_budget)
+                if limit <= 0:
+                    parts.append(
+                        {
+                            "type": "text",
+                            "text": label + " content omitted: per-turn text budget exhausted.",
+                        }
+                    )
+                    continue
+                text, truncated = store.read_text_prefix(row, limit)
+                turn_budget -= len(text.encode("utf-8"))
+                note = " (truncated)" if truncated else ""
+                parts.append({"type": "text", "text": label + note})
+                if text:
+                    parts.append({"type": "text", "text": text})
+            else:
+                parts.append(
+                    {
+                        "type": "text",
+                        "text": (
+                            label
+                            + " stored and downloadable, but document content "
+                            "extraction is not available on this endpoint; its "
+                            "contents were not read."
+                        ),
+                    }
+                )
+        return parts
+
+    async def _apply_turn_attachments(
+        self, session_id: str, body: Dict[str, Any], user_message: Any
+    ) -> tuple[Any, Optional["web.Response"]]:
+        """Fold ``attachment_ids`` into the turn's content.
+
+        Returns ``user_message`` untouched when the request references no
+        attachments, so ordinary text-only turns take byte-for-byte the same
+        path they did before this feature existed.  Validation is atomic and
+        happens before any agent execution.
+        """
+        raw = body.get("attachment_ids")
+        if raw is None:
+            return user_message, None
+        if not isinstance(raw, list):
+            return None, web.json_response(
+                _openai_error(
+                    "attachment_ids must be an array of attachment IDs",
+                    code="invalid_attachment_ids",
+                    param="attachment_ids",
+                ),
+                status=400,
+            )
+        if not raw:
+            return user_message, None
+
+        store, err = await self._attachment_store_or_503()
+        if err:
+            return None, err
+        try:
+            rows = await asyncio.to_thread(store.resolve_for_turn, session_id, raw)
+            parts = await asyncio.to_thread(self._attachment_content_parts, store, rows)
+        except AttachmentError as exc:
+            return None, self._attachment_error_response(exc)
+        except OSError:
+            logger.exception("Reading attachment bytes failed for session %s", session_id)
+            return None, web.json_response(
+                _openai_error(
+                    "Attachment storage failed.", code="attachment_storage_failed"
+                ),
+                status=507,
+            )
+
+        merged: List[Any] = []
+        if isinstance(user_message, str):
+            if user_message:
+                merged.append({"type": "text", "text": user_message})
+        elif isinstance(user_message, list):
+            merged.extend(user_message)
+        merged.extend(parts)
+        try:
+            # Re-normalize for defense in depth and to reuse the existing
+            # text-only collapse rule, so a turn whose attachments are all
+            # text still reaches the pipeline as a plain string.
+            return _normalize_multimodal_content(merged), None
+        except ValueError as exc:
+            return None, _multimodal_validation_error(exc, param="attachment_ids")
+
+    @staticmethod
+    def _content_disposition(name: str) -> str:
+        """Build an attachment Content-Disposition for an already-sanitized name."""
+        from urllib.parse import quote
+
+        ascii_name = name.encode("ascii", "replace").decode("ascii")
+        ascii_name = ascii_name.replace("\\", "_").replace('"', "_") or "file"
+        return (
+            f'attachment; filename="{ascii_name}"; '
+            f"filename*=UTF-8''{quote(name, safe='')}"
+        )
 
     async def _handle_fork_session(self, request: "web.Request") -> "web.Response":
         """POST /api/sessions/{session_id}/fork — branch via current SessionDB primitives."""
@@ -4579,7 +5101,12 @@ class APIServerAdapter(BasePlatformAdapter):
         body, err = await self._read_json_body(request)
         if err:
             return err
-        user_message, err = _session_chat_user_message(body)
+        requested_attachments = body.get("attachment_ids")
+        has_attachments = isinstance(requested_attachments, list) and bool(requested_attachments)
+        user_message, err = _session_chat_user_message(body, allow_empty=has_attachments)
+        if err is not None:
+            return err
+        user_message, err = await self._apply_turn_attachments(session_id, body, user_message)
         if err is not None:
             return err
         system_prompt = body.get("system_message") or body.get("instructions")
@@ -4696,7 +5223,12 @@ class APIServerAdapter(BasePlatformAdapter):
         body, err = await self._read_json_body(request)
         if err:
             return err
-        user_message, err = _session_chat_user_message(body)
+        requested_attachments = body.get("attachment_ids")
+        has_attachments = isinstance(requested_attachments, list) and bool(requested_attachments)
+        user_message, err = _session_chat_user_message(body, allow_empty=has_attachments)
+        if err is not None:
+            return err
+        user_message, err = await self._apply_turn_attachments(session_id, body, user_message)
         if err is not None:
             return err
         system_prompt = body.get("system_message") or body.get("instructions")
